@@ -5,6 +5,7 @@ from pickle import dumps, loads  # nosec
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from django.conf import settings
 from django.core.validators import validate_slug
 from django.db import models
 from django.http import HttpRequest
@@ -40,6 +41,7 @@ class FlowAuthenticationRequirement(models.TextChoices):
     REQUIRE_SUPERUSER = "require_superuser"
     REQUIRE_REDIRECT = "require_redirect"
     REQUIRE_OUTPOST = "require_outpost"
+    REQUIRE_TOKEN = "require_token"
 
 
 class NotConfiguredAction(models.TextChoices):
@@ -126,7 +128,7 @@ def in_memory_stage(view: type[StageView], **kwargs) -> Stage:
     # we set the view as a separate property and reference a generic function
     # that returns that member
     setattr(stage, "__in_memory_type", view)
-    stage.name = _("Dynamic In-memory stage: {doc}".format_map({"doc": view.__doc__}))
+    stage.name = _("Dynamic In-memory stage: {doc}").format(doc=view.__doc__)
     stage._meta.verbose_name = class_to_path(view)
     for key, value in kwargs.items():
         setattr(stage, key, value)
@@ -185,25 +187,47 @@ class Flow(SerializerModel, PolicyBindingModel):
         help_text=_("Required level of authentication and authorization to access a flow."),
     )
 
-    def background_url(self, request: HttpRequest | None = None) -> str:
+    def background_url(
+        self,
+        request: HttpRequest | None = None,
+        use_cache: bool = True,
+    ) -> str:
         """Get the URL to the background image"""
         if not self.background:
             if request:
-                return request.brand.branding_default_flow_background_url()
+                return request.brand.branding_default_flow_background_url(
+                    request,
+                    use_cache=use_cache,
+                )
             return (
                 CONFIG.get("web.path", "/")[:-1] + "/static/dist/assets/images/flow_background.jpg"
             )
 
-        return get_file_manager(FileUsage.MEDIA).file_url(self.background, request)
+        return get_file_manager(FileUsage.MEDIA).file_url(
+            self.background,
+            request,
+            use_cache=use_cache,
+        )
 
-    def background_themed_urls(self, request: HttpRequest | None = None) -> dict[str, str] | None:
+    def background_themed_urls(
+        self,
+        request: HttpRequest | None = None,
+        use_cache: bool = True,
+    ) -> dict[str, str] | None:
         """Get themed URLs for background if it contains %(theme)s"""
         if not self.background:
             if request:
-                return request.brand.branding_default_flow_background_themed_urls()
+                return request.brand.branding_default_flow_background_themed_urls(
+                    request,
+                    use_cache=use_cache,
+                )
             return None
 
-        return get_file_manager(FileUsage.MEDIA).themed_urls(self.background, request)
+        return get_file_manager(FileUsage.MEDIA).themed_urls(
+            self.background,
+            request,
+            use_cache=use_cache,
+        )
 
     stages = models.ManyToManyField(Stage, through="FlowStageBinding", blank=True)
 
@@ -212,6 +236,16 @@ class Flow(SerializerModel, PolicyBindingModel):
         from authentik.flows.api.flows import FlowSerializer
 
         return FlowSerializer
+
+    def inspector_accessible(self, request: HttpRequest) -> bool:
+        """Check if the flow inspector is accessible for this flow, permission-wise"""
+        if settings.DEBUG:
+            return True
+        if not request.user.is_authenticated or not request.user.pk:
+            return False
+        return request.user.has_perm("authentik_flows.inspect_flow", self) or request.user.has_perm(
+            "authentik_flows.inspect_flow"
+        )
 
     def __str__(self) -> str:
         return f"Flow {self.name} ({self.slug})"

@@ -8,15 +8,15 @@ from uuid import uuid4
 
 from django.db import models
 from django.templatetags.static import static
-from django.utils.translation import gettext as _
+from django.utils.translation import gettext_lazy as _
 from rest_framework.serializers import Serializer
 
-from authentik.core.models import ExpiringModel
 from authentik.crypto.models import CertificateKeyPair
-from authentik.lib.models import DomainlessURLValidator, InternallyManagedMixin
+from authentik.lib.models import DomainlessURLValidator, ExpiringModel, InternallyManagedMixin
 from authentik.outposts.models import OutpostModel
 from authentik.providers.oauth2.models import (
-    ClientTypes,
+    ClientType,
+    GrantType,
     OAuth2Provider,
     RedirectURI,
     RedirectURIMatchingMode,
@@ -39,7 +39,7 @@ class ProxySession(InternallyManagedMixin, ExpiringModel):
     class Meta:
         verbose_name = _("Proxy Session")
         verbose_name_plural = _("Proxy Sessions")
-        indexes = [
+        indexes = ExpiringModel.Meta.indexes + [
             models.Index(fields=["user_id"]),
         ]
 
@@ -146,7 +146,7 @@ class ProxyProvider(OutpostModel, OAuth2Provider):
 
     @property
     def icon_url(self) -> str | None:
-        return static("authentik/sources/proxy.svg")
+        return static("authentik/sources/proxy/light.svg")
 
     @property
     def serializer(self) -> type[Serializer]:
@@ -161,7 +161,12 @@ class ProxyProvider(OutpostModel, OAuth2Provider):
 
     def set_oauth_defaults(self):
         """Ensure all OAuth2-related settings are correct"""
-        self.client_type = ClientTypes.CONFIDENTIAL
+        self.grant_types = [
+            GrantType.AUTHORIZATION_CODE,
+            GrantType.CLIENT_CREDENTIALS,
+            GrantType.PASSWORD,
+        ]
+        self.client_type = ClientType.CONFIDENTIAL
         self.signing_key = None
         self.include_claims_in_id_token = True
         scopes = ScopeMapping.objects.filter(

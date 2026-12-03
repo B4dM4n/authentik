@@ -80,7 +80,7 @@ class ConsentStageView(ChallengeStageView):
 
     def should_always_prompt(self) -> bool:
         """Check if the current request should require a prompt for non consent reasons,
-        i.e. this stage injected from another stage, mode is always requireed or no application
+        i.e. this stage injected from another stage, mode is always required or no application
         is set."""
         current_stage: ConsentStage = self.executor.current_stage
         # Make this StageView work when injected, in which case `current_stage` is an instance
@@ -106,7 +106,7 @@ class ConsentStageView(ChallengeStageView):
         if PLAN_CONTEXT_PENDING_USER in self.executor.plan.context:
             user = self.executor.plan.context[PLAN_CONTEXT_PENDING_USER]
 
-        consent: UserConsent | None = UserConsent.filter_not_expired(
+        consent: UserConsent | None = UserConsent.objects.filter(
             user=user, application=application
         ).first()
         self.executor.plan.context[PLAN_CONTEXT_CONSENT] = consent
@@ -150,5 +150,13 @@ class ConsentStageView(ChallengeStageView):
             consent.expiring = False
         if current_stage.mode == ConsentMode.EXPIRING:
             consent.expires = now() + timedelta_from_string(current_stage.consent_expire_in)
+        # Expired consents are hidden from the default manager but might not have been
+        # cleaned up yet, in which case they'd conflict with the unique constraint
+        UserConsent.objects.including_expired().filter(
+            user=consent.user,
+            application=application,
+            expiring=True,
+            expires__lt=now(),
+        ).exclude(pk=consent.pk).delete()
         consent.save()
         return self.executor.stage_ok()
