@@ -24,6 +24,7 @@ from authentik.core.sources.stage import (
     PLAN_CONTEXT_SOURCES_CONNECTION,
     PostSourceStage,
 )
+from authentik.core.user_switching import SESSION_KEY_ADD_USER
 from authentik.events.models import Event, EventAction
 from authentik.flows.exceptions import FlowNonApplicableException
 from authentik.flows.models import Flow, FlowToken, Stage, in_memory_stage
@@ -33,10 +34,12 @@ from authentik.flows.planner import (
     PLAN_CONTEXT_REDIRECT,
     PLAN_CONTEXT_SOURCE,
     PLAN_CONTEXT_SSO,
+    PLAN_CONTEXT_USER_SWITCH_ADD_USER,
     FlowPlanner,
 )
 from authentik.flows.stage import StageView
 from authentik.flows.views.executor import NEXT_ARG_NAME, SESSION_KEY_GET
+from authentik.lib.tracing import TracingIgnoredException
 from authentik.lib.views import bad_request_message
 from authentik.policies.denied import AccessDeniedResponse
 from authentik.policies.utils import delete_none_values
@@ -126,26 +129,62 @@ class SourceFlowManager:
         self.user_info = user_info
         self._logger = get_logger().bind(source=source, identifier=identifier)
         self.policy_context = policy_context
+        # The source was started from "Add user", so the login must add another user to this
+        # browser instead of linking to or replacing the current user.
+        self.is_user_switch_add_user = bool(request.session.pop(SESSION_KEY_ADD_USER, False))
 
         self.user_properties = self.mapper.build_object_properties(
             object_type=User, request=request, user=None, **self.user_info
         )
+        groups_manager = self.mapper.get_manager(Group, ["group_id", *self.user_info.keys()])
         self.groups_properties = {
             group_id: self.mapper.build_object_properties(
                 object_type=Group,
+                manager=groups_manager,
                 request=request,
                 user=None,
                 group_id=group_id,
                 **self.user_info,
             )
-            for group_id in self.user_properties.setdefault("groups", [])
+            for group_id in self._keyable_group_ids(self.user_properties.setdefault("groups", []))
         }
         del self.user_properties["groups"]
+
+    def _keyable_group_ids(self, group_ids: list[Any]) -> list[Any]:
+        """Drop group identifiers that cannot be used as a `groups_properties` key.
+
+        An unhashable identifier, such as an object in an IdP's `groups` claim,
+        raised `TypeError` out of the constructor and surfaced as HTTP 500,
+        locking every member of that group out of the source. Skipped entries are
+        recorded so a user arriving with fewer groups than the IdP granted stays
+        visible to an operator.
+        """
+        keyable = []
+        skipped = []
+        for group_id in group_ids:
+            try:
+                hash(group_id)
+            except TypeError:
+                skipped.append(group_id)
+            else:
+                keyable.append(group_id)
+        if skipped:
+            self._logger.warning("Skipping groups with an unusable identifier", groups=skipped)
+            Event.new(
+                EventAction.CONFIGURATION_ERROR,
+                message=(
+                    f"Source '{self.source.name}' returned {len(skipped)} group(s) whose "
+                    "identifier is not a string; they were not applied to the user."
+                ),
+                source=self.source,
+                groups=skipped,
+            ).from_http(self.request)
+        return keyable
 
     def get_action(self, **kwargs) -> tuple[Action, UserSourceConnection | None]:  # noqa: PLR0911
         """decide which action should be taken"""
         # When request is authenticated, always link
-        if self.request.user.is_authenticated:
+        if self.request.user.is_authenticated and not self.is_user_switch_add_user:
             new_connection = self.user_connection_type(
                 source=self.source, identifier=self.identifier
             )
@@ -154,7 +193,7 @@ class SourceFlowManager:
             if existing := self.user_connection_type.objects.filter(
                 source=self.source, identifier=self.identifier
             ).first():
-                existing = self.update_user_connection(existing)
+                existing = self.update_user_connection(existing, **kwargs)
                 return Action.AUTH, existing
             return Action.LINK, new_connection
 
@@ -186,6 +225,12 @@ class SourceFlowManager:
                     self._logger.debug("Handling auth user")
                     return self.handle_auth(connection)
                 if action == Action.ENROLL:
+                    if self.is_user_switch_add_user:
+                        return self.error_handler(
+                            TracingIgnoredException(
+                                _("New users can't enroll while adding a user.")
+                            )
+                        )
                     self._logger.debug("Handling enrollment of new user")
                     return self.handle_enroll(connection)
             if action == Action.DENY and self.matcher.failure:
@@ -199,10 +244,8 @@ class SourceFlowManager:
         error = Exception(
             _(
                 "Request to authenticate with {source} has been denied. Please authenticate "
-                "with the source you've previously signed up with.".format_map(
-                    {"source": self.source.name}
-                )
-            ),
+                "with the source you've previously signed up with."
+            ).format(source=self.source.name),
         )
         return self.error_handler(error)
 
@@ -283,6 +326,8 @@ class SourceFlowManager:
         )
         flow_context.update(self.policy_context)
         flow_context.setdefault(PLAN_CONTEXT_REDIRECT, final_redirect)
+        if self.is_user_switch_add_user:
+            flow_context[PLAN_CONTEXT_USER_SWITCH_ADD_USER] = True
 
         if not flow:
             # We only check for the flow token here if we don't have a flow, otherwise we rely on
@@ -338,10 +383,8 @@ class SourceFlowManager:
             stages=[
                 in_memory_stage(
                     MessageStage,
-                    message=_(
-                        "Successfully authenticated with {source}!".format_map(
-                            {"source": self.source.name}
-                        )
+                    message=_("Successfully authenticated with {source}!").format(
+                        source=self.source.name
                     ),
                 )
             ],
@@ -359,7 +402,7 @@ class SourceFlowManager:
         """Handler when the user was already authenticated and linked an external source
         to their account."""
         # When request isn't authenticated we jump straight to auth
-        if not self.request.user.is_authenticated:
+        if not self.request.user.is_authenticated or self.is_user_switch_add_user:
             return self.handle_auth(connection)
         # When an override flow token exists we actually still use a flow for link
         # to continue the existing flow we came from
@@ -373,13 +416,13 @@ class SourceFlowManager:
         ).from_http(self.request)
         messages.success(
             self.request,
-            _("Successfully linked {source}!".format_map({"source": self.source.name})),
+            _("Successfully linked {source}!").format(source=self.source.name),
         )
         return redirect(
             reverse(
                 "authentik_core:if-user",
             )
-            + "#/settings;page-sources"
+            + "settings/sources"
         )
 
     def handle_enroll(
@@ -400,10 +443,8 @@ class SourceFlowManager:
             stages=[
                 in_memory_stage(
                     MessageStage,
-                    message=_(
-                        "Successfully authenticated with {source}!".format_map(
-                            {"source": self.source.name}
-                        )
+                    message=_("Successfully authenticated with {source}!").format(
+                        source=self.source.name
                     ),
                 )
             ],
