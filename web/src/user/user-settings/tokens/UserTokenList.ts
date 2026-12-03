@@ -6,9 +6,10 @@ import "#elements/forms/DeleteBulkForm";
 import "#elements/forms/ModalForm";
 import "#user/user-settings/tokens/UserTokenForm";
 import "@patternfly/elements/pf-tooltip/pf-tooltip.js";
+import PFDescriptionList from "@patternfly/patternfly/components/DescriptionList/description-list.css";
 
-import { DEFAULT_CONFIG } from "#common/api/config";
-import { intentToLabel } from "#common/labels";
+import { aki } from "#common/api/client";
+import { formatIntentLabel } from "#common/labels";
 import { formatElapsedTime } from "#common/temporal";
 
 import { IconTokenCopyButton } from "#elements/buttons/IconTokenCopyButton";
@@ -21,10 +22,13 @@ import { msg } from "@lit/localize";
 import { CSSResult, html, TemplateResult } from "lit";
 import { customElement, property } from "lit/decorators.js";
 
-import PFDescriptionList from "@patternfly/patternfly/components/DescriptionList/description-list.css";
-
 @customElement("ak-user-token-list")
 export class UserTokenList extends Table<Token> {
+    public static override verboseName = msg("Token", { id: "tokens.verbose-name.label" });
+    public static override verboseNamePlural = msg("Tokens", {
+        id: "tokens.verbose-name-plural.label",
+    });
+
     protected override searchEnabled = true;
 
     public override expandable = true;
@@ -45,7 +49,7 @@ export class UserTokenList extends Table<Token> {
             currentUser = session ? session.user : null;
         }
 
-        return new CoreApi(DEFAULT_CONFIG).coreTokensList({
+        return aki(CoreApi).coreTokensList({
             ...(await this.defaultEndpointConfig()),
             managed: "",
             // The user might have access to other tokens that aren't for their user
@@ -115,14 +119,16 @@ export class UserTokenList extends Table<Token> {
                 </dt>
                 <dd class="pf-c-description-list__description">
                     <div class="pf-c-description-list__text">
-                        ${item.expiring
-                            ? html`<pf-tooltip
-                                  position="top"
-                                  .content=${item.expires?.toLocaleString()}
-                              >
-                                  ${formatElapsedTime(item.expires!)}
-                              </pf-tooltip>`
-                            : msg("-")}
+                        ${
+                            item.expiring
+                                ? html`<pf-tooltip
+                                      position="top"
+                                      .content=${item.expires?.toLocaleString()}
+                                  >
+                                      ${formatElapsedTime(item.expires!)}
+                                  </pf-tooltip>`
+                                : msg("-")
+                        }
                     </div>
                 </dd>
             </div>
@@ -132,7 +138,7 @@ export class UserTokenList extends Table<Token> {
                 </dt>
                 <dd class="pf-c-description-list__description">
                     <div class="pf-c-description-list__text">
-                        ${intentToLabel(item.intent ?? IntentEnum.Api)}
+                        ${formatIntentLabel(item.intent ?? IntentEnum.Api)}
                     </div>
                 </dd>
             </div>
@@ -141,12 +147,12 @@ export class UserTokenList extends Table<Token> {
 
     renderToolbarSelected(): TemplateResult {
         const disabled = this.selectedElements.length < 1;
+
         return html`<ak-forms-delete-bulk
-            object-label=${msg("Token(s)")}
             .objects=${this.selectedElements}
             .metadata=${(item: Token) => [{ key: msg("Identifier"), value: item.identifier }]}
             .delete=${(item: Token) =>
-                new CoreApi(DEFAULT_CONFIG).coreTokensDestroy({
+                aki(CoreApi).coreTokensDestroy({
                     identifier: item.identifier,
                 })}
         >
@@ -175,7 +181,7 @@ export class UserTokenList extends Table<Token> {
                         </pf-tooltip>
                     </button>
                 </ak-forms-modal>
-                ${IconTokenCopyButton(item.identifier)}
+                ${IconTokenCopyButton(item)}
             `,
         ];
     }
